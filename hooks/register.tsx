@@ -53,6 +53,10 @@ const board = atom({ plugin: 'main-task-board', key: 'board' } as const, EMPTY_B
 const asks = atom({ plugin: 'main-task-board', key: 'asks' } as const, EMPTY_ASKS, {
   shape: 'asks-1',
 })
+// 質問の欄に打っている途中の文。欄の key ごとに持つ。欄の下に全文を出すために使う。
+const drafts = atom({ plugin: 'main-task-board', key: 'drafts' } as const, {} as Record<string, string>, {
+  shape: 'drafts-1',
+})
 
 const STATUS_MARK: Record<DecisionStatus, string> = {
   decided: '✓',
@@ -95,6 +99,37 @@ function clean(value: unknown, limit = 300): string {
   const one = value.replace(/\s+/g, ' ').trim()
 
   return one.length > limit ? `${one.slice(0, limit)}…` : one
+}
+
+/** 端末で文字が占める幅の目安。日本語などの全角の文字を 2、ほかを 1 と数える。 */
+function cells(text: string): number {
+  let n = 0
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0
+    const wide =
+      (c >= 0x1100 && c <= 0x115f) ||
+      (c >= 0x2e80 && c <= 0xa4cf) ||
+      (c >= 0xac00 && c <= 0xd7a3) ||
+      (c >= 0xf900 && c <= 0xfaff) ||
+      (c >= 0xfe30 && c <= 0xfe4f) ||
+      (c >= 0xff00 && c <= 0xff60) ||
+      (c >= 0xffe0 && c <= 0xffe6)
+    n += wide ? 2 : 1
+  }
+
+  return n
+}
+
+/**
+ * 質問の欄に収まりきらないかもしれない文か。欄は長い 1 行を折り返さずに「…」で切り、3 行を超えると中でスクロールする。
+ * 欄の幅は、パネルの幅から枠と余白(4)と、右に出る Enter の案内(25 ほど)を引いた分。
+ * 見落とすと元の不具合に戻り、余計に出しても薄い字の行が増えるだけなので、少し狭めに見積もる。
+ */
+function overflows(text: string, columns: number): boolean {
+  const lines = text.split('\n')
+  const room = Math.max(10, columns - 32)
+
+  return lines.length > 3 || lines.some(line => cells(line) > room)
 }
 
 function isStatus(value: unknown): value is DecisionStatus {
@@ -389,6 +424,15 @@ async function startCheck($: EngineInterface, entry: Ask, what: string, history:
   }
 }
 
+/** 質問の欄に打っている途中の文を残す。空なら消す。 */
+function keep($: EngineInterface, key: string, value: string) {
+  void update($, drafts, now => {
+    const { [key]: _, ...rest } = now
+
+    return value === '' ? rest : { ...rest, [key]: value }
+  }).catch(() => undefined)
+}
+
 async function ask($: EngineInterface, question: string, parentId?: string) {
   const q = question.trim()
   if (q === '') return
@@ -482,6 +526,8 @@ export const register: Register = (on, options) => {
       argumentHint: '[質問]',
       immediate: true,
     })
+    // 打っている途中の文は、読み込み直しても残る。欄の中身は残るとは限らないので、古い全文を出さないよう消す。
+    await update($, drafts, () => ({}))
     // 読み込み直すと、動いていた確認は結果を返せない。途中だったものは途切れたと表示する。
     await update($, asks, view => ({
       ...view,
@@ -735,10 +781,22 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    const current = await read($, board)
+    // 3 つを 1 回の await でまとめて読む。順に読むと、テストで、描いている間に入った質問が描き直されなかった(原因は未確認)。
+    const [current, view, typing] = await Promise.all([read($, board), read($, asks), read($, drafts)])
     const { done, total, focus } = progress(current)
     const path = flow(current)
-    const view = await read($, asks)
+    // 欄は長い 1 行を折り返さないので、収まらない文を打っている間は、欄の下に全文を折り返して出す。
+    const whole = (key: string) => {
+      const text = typing[key] ?? ''
+      if (!overflows(text, e.props.bodyColumns)) return undefined
+
+      return (
+        <Box key={`whole:${key}`} flexDirection="column" marginTop={1}>
+          <Text dimColor>入力中の全文:</Text>
+          <Text dimColor>{text}</Text>
+        </Box>
+      )
+    }
     // 一覧には最初の質問だけを出し、続けて聞いた質問は、開いた質問の下にやり取りとして並べる。
     const roots = view.list.filter(one => one.parentId === undefined)
     const opened = roots.find(one => one.id === view.openId) ?? roots[0]
@@ -974,7 +1032,17 @@ export const register: Register = (on, options) => {
             onPress={() => void $.ui.focus({ requestId: PANE, key: 'q' }).catch(() => undefined)}
           />
           {/* 1 行の欄だと、長い文や複数行を貼ったときに末尾が切れる。3 行にして、超えた分は欄の中でスクロールさせる。 */}
-          <Input key="q" autoFocus rows={3} onSubmit={value => void ask($, value).catch(() => undefined)} />
+          <Input
+            key="q"
+            autoFocus
+            rows={3}
+            onInput={value => keep($, 'q', value)}
+            onSubmit={value => {
+              keep($, 'q', '')
+              void ask($, value).catch(() => undefined)
+            }}
+          />
+          {whole('q')}
         </Box>
         {roots.length === 0 && (
           <Box flexDirection="column" marginTop={1}>
@@ -1004,8 +1072,13 @@ export const register: Register = (on, options) => {
               <Input
                 key={`reply:${opened.id}`}
                 rows={3}
-                onSubmit={value => void ask($, value, opened.id).catch(() => undefined)}
+                onInput={value => keep($, `reply:${opened.id}`, value)}
+                onSubmit={value => {
+                  keep($, `reply:${opened.id}`, '')
+                  void ask($, value, opened.id).catch(() => undefined)
+                }}
               />
+              {whole(`reply:${opened.id}`)}
             </Box>
           </Box>
         )}

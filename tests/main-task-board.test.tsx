@@ -358,6 +358,27 @@ test('質問: 続けて聞くと、前のやり取りがモデルに渡り、最
   await ui.unmount()
 })
 
+test('質問: 欄に収まらない文を打っている間は、欄の下に全文を出し、送ると消す', async ($, on) => {
+  const seen = world(on)
+  await $.session.start(SESSION)
+  const ui = await $.ui.mount(PANE)
+
+  // 短い文は欄に収まるので、全文を出さない。
+  await ui.input({ key: 'q', text: '短い質問', kind: 'change' })
+  expect(await hidden(ui, /^入力中の全文:$/)).toBe(true)
+
+  // 貼り付けた長い文の後ろに打ち足しても、末尾まで読める。
+  const long = `${'Lake 層の一意のテスト(byte_hash)は、取り込みのたびに全行を比べますか。'.repeat(4)}追記した部分`
+  await ui.input({ key: 'q', text: long, kind: 'change' })
+  expect(await shown(ui, /^入力中の全文:$/)).toBe('')
+  expect(await shown(ui, /追記した部分$/)).toBe('')
+
+  await ui.input({ key: 'q', text: long })
+  await until(() => seen.toasts.length === 1)
+  expect(await hidden(ui, /^入力中の全文:$/)).toBe(true)
+  await ui.unmount()
+})
+
 test(
   '設定: 読む人の説明と質問ログのフォルダを入れると、指示に入り、ファイルに追記される',
   { options: { reader: 'SQL は書ける。フロントエンドには慣れていない', askLogDir: 'notes/questions' } },

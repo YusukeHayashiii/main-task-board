@@ -43,6 +43,8 @@ declare module 'claude-code' {
     'main-task-board': {
       board: Shaped<Board>
       asks: Shaped<AskView>
+      /** 質問の欄に打っている途中の文。欄の key ごと。 */
+      drafts: Shaped<Record<string, string>>
     }
   }
 }
